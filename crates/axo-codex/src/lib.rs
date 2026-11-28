@@ -23,6 +23,7 @@ pub fn provider(http: reqwest::Client) -> axo_ai::Provider {
         env: Vec::new(),
         requires_key: true,
         oauth_only: false,
+        request_metadata_keys: Vec::new(),
         login: Some(Arc::new(login::CodexLogin::new(http.clone()))),
         rewrite: None,
         transport: Some(Arc::new(transport::CodexTransport { http: http.clone() })),

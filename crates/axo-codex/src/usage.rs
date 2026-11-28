@@ -146,7 +146,7 @@ fn window(
         resets_at: reset(reset_at, reset_after, now),
         window_ms,
         model: model.map(str::to_owned),
-        spend: None,
+        ..Default::default()
     })
 }
 

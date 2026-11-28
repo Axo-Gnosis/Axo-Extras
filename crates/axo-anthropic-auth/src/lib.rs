@@ -30,6 +30,7 @@ pub fn provider() -> Result<axo_ai::Provider, Error> {
         env: Vec::new(),
         requires_key: true,
         oauth_only: true,
+        request_metadata_keys: Vec::new(),
         login: Some(Arc::new(login::AnthropicAuthLogin::new(http.clone()))),
         rewrite: None,
         transport: Some(Arc::new(transport::AnthropicAuthTransport {
