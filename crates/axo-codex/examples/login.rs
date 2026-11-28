@@ -52,7 +52,8 @@ impl LoginInteraction for Stdin {
             .flatten()
             .map(|line| line.trim().to_owned())
             .filter(|line| !line.is_empty())
-            .ok_or_else(|| Error::Auth("no input".into()))
+            // No stdin, EOF or a blank line: let a login with a browser callback keep waiting.
+            .ok_or(Error::InputUnavailable)
     }
 
     async fn select(&self, _select: &LoginSelect) -> Result<String, Error> {

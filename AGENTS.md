@@ -35,7 +35,7 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
 ## Living Documentation
 
 - **README.md**: the crate table, provider registration, versioning, and checks. Update it with every crate, API, or behavior change.
-- **crates/<crate>/README.md**: the reference for a crate that needs more than a table row (currently axo-predict and axo-memory).
+- **crates/<crate>/README.md**: the reference for a crate that needs more than a table row (currently axo-predict, axo-memory and axo-antigravity).
 
 ## Versioning
 

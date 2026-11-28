@@ -4,14 +4,13 @@ use std::fmt::Write as _;
 
 use async_trait::async_trait;
 use axo_ai::{Error, Model, ModelAuth, ModelsRequest, ProviderModels};
-use percent_encoding::percent_decode_str;
 use reqwest::StatusCode;
 use serde_json::Value;
 
-use crate::PROJECT_ID;
 use crate::catalog::parse_roster;
 use crate::cloud_code::CloudCodeClient;
-use crate::project::{MAX_RESPONSE_BYTES, read_json, rpc_detail_reason};
+use crate::json::{MAX_RESPONSE_BYTES, read_json};
+use crate::project::rpc_detail_reason;
 
 #[async_trait]
 impl ProviderModels for CloudCodeClient {
@@ -25,7 +24,9 @@ impl ProviderModels for CloudCodeClient {
 }
 
 impl CloudCodeClient {
-    async fn fetch_available_models(&self, auth: &ModelAuth) -> Result<Value, Error> {
+    /// The account roster as bounded JSON, for model listing and the usage fallback alike.
+    /// Any failure is an error, so axo keeps the previous good result.
+    pub(crate) async fn fetch_available_models(&self, auth: &ModelAuth) -> Result<Value, Error> {
         let request = list_request(self, auth)?;
         let response = self.execute(request).await.map_err(|error| {
             let reason = if error.is_timeout() {
@@ -36,38 +37,27 @@ impl CloudCodeClient {
             Error::Auth(format!("Antigravity model listing: {reason}"))
         })?;
         let status = response.status();
+        // The request's ACCOUNT_TIMEOUT also covers reading the response body.
         if !status.is_success() {
-            let error = if status == StatusCode::FORBIDDEN {
-                // The request's ACCOUNT_TIMEOUT also covers reading the response body.
-                let body = read_json(response, MAX_RESPONSE_BYTES).await;
-                let project = auth.credential_metadata.get(PROJECT_ID).map(String::as_str);
-                listing_rejection(status, body.as_ref(), [auth.api_key.as_deref(), project])
+            let body = if status == StatusCode::FORBIDDEN {
+                read_json(response, MAX_RESPONSE_BYTES).await
             } else {
-                listing_rejection(status, None, [None; 2])
+                None
             };
-            return Err(error);
+            return Err(listing_rejection(status, body.as_ref()));
         }
-        response.json().await.map_err(|error| {
-            let reason = if error.is_decode() {
-                "invalid JSON"
-            } else if error.is_timeout() {
-                "response body timed out"
-            } else {
-                "response body read failed"
-            };
+        read_json(response, MAX_RESPONSE_BYTES).await.ok_or_else(|| {
             Error::Config(format!(
-                "Antigravity model listing: {reason} (HTTP {})",
+                "Antigravity model listing: invalid, oversized or incomplete JSON response (HTTP {})",
                 status.as_u16()
             ))
         })
     }
 }
 
-fn listing_rejection(
-    status: StatusCode,
-    body: Option<&Value>,
-    secrets: [Option<&str>; 2],
-) -> Error {
+/// Only the status, fixed RPC vocabulary and field shapes: upstream messages can carry
+/// account identifiers, links with tokens, or request data.
+fn listing_rejection(status: StatusCode, body: Option<&Value>) -> Error {
     let mut message = format!(
         "Antigravity model listing rejected (HTTP {})",
         status.as_u16()
@@ -93,53 +83,11 @@ fn listing_rejection(
                 write!(message, " {label}={value}").expect("writing to a String cannot fail");
             }
         }
-        if let Some(upstream) = error.and_then(|error| error["message"].as_str()) {
-            let upstream = sanitize_upstream_message(upstream, secrets);
-            if !upstream.is_empty() {
-                write!(message, "; upstream message (untrusted): {upstream}")
-                    .expect("writing to a String cannot fail");
-            }
-        }
     }
     Error::Auth(message)
 }
 
-fn sanitize_upstream_message(raw: &str, secrets: [Option<&str>; 2]) -> String {
-    let mut message = percent_decode_str(raw).decode_utf8_lossy().into_owned();
-    for secret in secrets
-        .into_iter()
-        .flatten()
-        .filter(|secret| !secret.is_empty())
-    {
-        message = message.replace(secret, "[redacted]");
-        // A literal credential can itself contain percent escapes.
-        let decoded = percent_decode_str(secret).decode_utf8_lossy();
-        if decoded != secret {
-            message = message.replace(decoded.as_ref(), "[redacted]");
-        }
-    }
-    message
-        .chars()
-        .map(|ch| {
-            // Also neutralize bidi formatting controls that can reorder diagnostic text.
-            if ch.is_control()
-                || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(512)
-        .collect()
-}
-
-fn known_rpc_status(error: &Value) -> Option<&'static str> {
+pub(crate) fn known_rpc_status(error: &Value) -> Option<&'static str> {
     // Indexed by canonical google.rpc.Code. REST HTTP codes are not RPC codes.
     const STATUS: [&str; 17] = [
         "OK",
@@ -242,8 +190,7 @@ mod tests {
                     "links": [{"url": "https://example.test/CANARY_PRIVATE_LINK"}],
                 }],
             }});
-            let error =
-                listing_rejection(StatusCode::FORBIDDEN, Some(&body), [None; 2]).to_string();
+            let error = listing_rejection(StatusCode::FORBIDDEN, Some(&body)).to_string();
             assert!(
                 error.contains("(HTTP 403) status=PERMISSION_DENIED"),
                 "{error}"
@@ -268,7 +215,7 @@ mod tests {
                 "metadata": {"reason": "SERVICE_DISABLED", "CANARY_KEY": "CANARY_VALUE"},
             }],
         }});
-        let error = listing_rejection(StatusCode::FORBIDDEN, Some(&body), [None; 2]).to_string();
+        let error = listing_rejection(StatusCode::FORBIDDEN, Some(&body)).to_string();
         assert!(
             error.ends_with(
                 "(HTTP 403): unclassified error body (error=object, status=string, details=array)"
@@ -286,25 +233,20 @@ mod tests {
     }
 
     #[test]
-    fn upstream_message_redacts_request_secrets_before_truncating_to_one_line() {
-        let token = "CANARY_token+secret";
-        let project = "CANARY-project%2Fsecret";
-        let prefix = "Bearer [redacted] Bearer [redacted] projects/[redacted] [redacted] ";
-        // The final token straddles the cutoff in the untruncated diagnostic.
-        let padding = "é".repeat(508 - prefix.chars().count());
-        let body = json!({"error": {"message": format!(
-            "  Bearer {token}\r\n%42earer%20CANARY_token%2bsecret%1b\u{202e}projects/{project}\tCANARY%2dproject%252Fsecret %00{padding}{token}",
-        )}});
-        let error = listing_rejection(
-            StatusCode::FORBIDDEN,
-            Some(&body),
-            [Some(token), Some(project)],
-        )
-        .to_string();
-        let (_, upstream) = error
-            .split_once("; upstream message (untrusted): ")
-            .unwrap();
-        assert_eq!(upstream, format!("{prefix}{padding}[red"));
-        assert_eq!(upstream.chars().count(), 512);
+    fn rejection_never_reflects_the_upstream_message() {
+        let body = json!({"error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "person@example.test: see https://accounts.google.com/verify?token=CANARY_TOKEN CANARY_UNRELATED",
+            "details": [{"reason": "SERVICE_DISABLED"}],
+        }});
+        let error = listing_rejection(StatusCode::FORBIDDEN, Some(&body)).to_string();
+        assert_eq!(
+            error,
+            "Antigravity model listing rejected (HTTP 403) status=PERMISSION_DENIED reason=SERVICE_DISABLED"
+        );
+        for leak in ["person@example.test", "https://", "CANARY_"] {
+            assert!(!error.contains(leak), "{error}");
+        }
     }
 }

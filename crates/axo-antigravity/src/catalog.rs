@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::PROVIDER;
 use crate::cloud_code::CLOUD_CODE_ORIGIN;
+use crate::json::null_default;
 use crate::wire::{WireLevel, WireProfile, WireVariant};
 
 pub(crate) fn parse_roster(raw: Value) -> Result<Vec<Model>, Error> {
@@ -59,14 +60,6 @@ enum GroupMember {
         #[serde(default, deserialize_with = "null_default")]
         thinking_suffix: String,
     },
-}
-
-fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]

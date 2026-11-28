@@ -1,6 +1,6 @@
 //! Antigravity OAuth and Cloud Code inference for hosts with an applicable desktop
 //! registration and public CLI build identity. Register with
-//! `Models::register(owner, axo_antigravity::provider(client, identity)?)`.
+//! `Models::register(owner, axo_antigravity::provider(http, client, identity)?)`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use axo_ai::{Error, Provider};
 
 mod catalog;
 mod cloud_code;
+mod json;
 mod login;
 mod models;
 mod project;
@@ -79,13 +80,16 @@ impl fmt::Debug for DesktopOAuthClient {
     }
 }
 
-/// The provider to pass to `Models::register`. It shares one dedicated HTTP client
-/// across login, project resolution, model listing, usage and inference, without redirects or retries.
+/// The provider to pass to `Models::register`. `http` carries the host's client settings
+/// (proxy, TLS roots, pool); the provider finalizes it into one dedicated client shared by
+/// login, project resolution, model listing, usage and inference, overriding redirects
+/// (never followed), retries (none), gzip decoding (on) and the connection deadline.
 pub fn provider(
+    http: reqwest::ClientBuilder,
     client: DesktopOAuthClient,
     identity: CliClientIdentity,
 ) -> Result<Provider, Error> {
-    let http = http_client()?;
+    let http = http_client(http)?;
     let cloud_code = Arc::new(CloudCodeClient::new(http.clone(), identity));
     Ok(Provider {
         id: PROVIDER.to_owned(),
@@ -106,8 +110,10 @@ pub fn provider(
     })
 }
 
-fn http_client() -> Result<reqwest::Client, Error> {
-    Ok(reqwest::Client::builder()
+/// A builder rather than a built client, whose redirect policy could not be enforced: an
+/// authenticated request must never follow a redirect away from its fixed origin.
+fn http_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, Error> {
+    Ok(builder
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .gzip(true)

@@ -5,16 +5,16 @@ use std::{collections::BTreeMap, time::Duration};
 use axo_ai::Error;
 use percent_encoding::percent_decode_str;
 use reqwest::Method;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::cloud_code::CloudCodeClient;
+use crate::json::{MAX_RESPONSE_BYTES, null_default, read_json};
 use crate::{ACCOUNT_TIMEOUT, PROJECT_ID};
 
 const ONBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// `None` means the account has no project context, not that the stored field is invalid.
 pub(crate) fn request_project(metadata: &BTreeMap<String, String>) -> Result<Option<&str>, Error> {
@@ -163,9 +163,9 @@ struct Discovery {
     project: Option<String>,
     current_tier: Option<Tier>,
     paid_tier: Option<Tier>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     allowed_tiers: Vec<Tier>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     ineligible_tiers: Vec<IneligibleTier>,
 }
 
@@ -189,7 +189,8 @@ fn deserialize_project<'de, D: Deserializer<'de>>(
 #[serde(rename_all = "camelCase")]
 struct Tier {
     id: Option<String>,
-    #[serde(default)]
+    // An unset or null flag is false, never proof of eligibility.
+    #[serde(default, deserialize_with = "null_default")]
     is_default: bool,
 }
 
@@ -296,11 +297,15 @@ fn discover(value: Value, token: &str) -> Result<Discovery, Error> {
                 .is_some_and(|tier| !tier.is_null() && !tier.is_object())
         })
         || ["allowedTiers", "ineligibleTiers"].into_iter().any(|key| {
-            value.get(key).is_some_and(|tiers| {
-                tiers
-                    .as_array()
-                    .is_none_or(|tiers| tiers.iter().any(|tier| !tier.is_object()))
-            })
+            // An omitted, null and empty repeated field are all the protobuf default.
+            value
+                .get(key)
+                .filter(|tiers| !tiers.is_null())
+                .is_some_and(|tiers| {
+                    tiers
+                        .as_array()
+                        .is_none_or(|tiers| tiers.iter().any(|tier| !tier.is_object()))
+                })
         })
     {
         return Err(invalid());
@@ -472,21 +477,6 @@ fn validation_url(input: &str, token: &str) -> Option<Url> {
     .then_some(url)
 }
 
-/// Read a capped JSON payload without ever retaining reqwest or serde errors containing data.
-pub(crate) async fn read_json<T: DeserializeOwned>(
-    mut response: reqwest::Response,
-    max_bytes: usize,
-) -> Option<T> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if chunk.len() > max_bytes - body.len() {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).ok()
-}
-
 fn failure(reason: &str) -> Error {
     Error::Auth(format!("Antigravity project: {reason}"))
 }
@@ -569,6 +559,70 @@ mod tests {
             .to_string();
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains("private reason"));
+        }
+    }
+
+    #[tokio::test]
+    async fn omitted_null_and_empty_tier_lists_mean_the_same_and_never_onboard() {
+        async fn discover_only(payload: Value) -> Result<Option<String>, Error> {
+            resolve_with("token", |request| {
+                assert!(matches!(request, Request::Discover), "must not onboard");
+                ready(Ok(payload.clone()))
+            })
+            .await
+        }
+        let with_lists = |mut payload: Value, lists: &Option<Value>| {
+            if let Some(lists) = lists {
+                payload["allowedTiers"] = lists.clone();
+                payload["ineligibleTiers"] = lists.clone();
+            }
+            payload
+        };
+        for lists in [None, Some(json!(null)), Some(json!([]))] {
+            let provisioned =
+                json!({"currentTier": {"id": "provisioned"}, "cloudaicompanionProject": "project"});
+            let resolved = discover_only(with_lists(provisioned, &lists))
+                .await
+                .unwrap();
+            assert_eq!(resolved.as_deref(), Some("project"));
+            let error = discover_only(with_lists(json!({}), &lists))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("explicitly offer"), "{error}");
+        }
+        for (payload, expected) in [
+            (
+                json!({"allowedTiers": [{"id": "offered", "isDefault": null}]}),
+                "explicitly offer",
+            ),
+            (
+                json!({"allowedTiers": null, "ineligibleTiers": [{"tierId": "offered", "reasonCode": "INELIGIBLE_ACCOUNT"}]}),
+                "not entitled",
+            ),
+            (
+                json!({"allowedTiers": [{"id": "offered", "isDefault": "true"}]}),
+                "invalid loadCodeAssist response",
+            ),
+            (
+                json!({"allowedTiers": {}}),
+                "invalid loadCodeAssist response",
+            ),
+            (
+                json!({"ineligibleTiers": "none"}),
+                "invalid loadCodeAssist response",
+            ),
+            (
+                json!({"allowedTiers": [null]}),
+                "invalid loadCodeAssist response",
+            ),
+            (
+                json!({"paidTier": {"id": null}, "allowedTiers": null}),
+                "invalid loadCodeAssist response",
+            ),
+        ] {
+            let error = discover_only(payload).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
         }
     }
 

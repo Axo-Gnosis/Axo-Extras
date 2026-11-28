@@ -17,6 +17,7 @@ axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "a3bdd73742fcf9a9703
 # Versions and features match axo's `[workspace.dependencies]`.
 async-trait = "0.1.92"
 base64 = "0.23.1"
+bytes = "1.12.1"
 futures = "0.3.34"
 jiff = "0.2.38"
 rand = "0.10.3"
@@ -35,6 +36,7 @@ unicode-normalization = "0.1.26"
 url = "2.5.8"
 # Not in axo.
 anyhow = "1.0"
+percent-encoding = "2.3.2"
 # candle and tokenizers match the host's, or the host builds two of each.
 candle-core = "0.11"
 candle-nn = "0.11"

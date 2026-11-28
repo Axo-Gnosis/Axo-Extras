@@ -3,17 +3,24 @@
 use async_trait::async_trait;
 use axo_ai::{
     Error, Model, ProviderRequest, ProviderResponse, ProviderTransport, RequestContext,
-    ThinkingLevel,
+    ThinkingLevel, is_overflow_diagnostic,
 };
-use reqwest::Method;
+use futures::StreamExt;
 use reqwest::header::{ACCEPT, HeaderMap};
-use serde_json::{Value, json};
+use reqwest::{Method, StatusCode};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::cloud_code::CloudCodeClient;
+use crate::json::read_json;
 use crate::project::request_project;
 use crate::wire::WireProfile;
-use crate::{login_required, tools};
+use crate::{ACCOUNT_TIMEOUT, login_required, tools};
+
+const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
+/// The only rejection forwarded to core, with fixed text its overflow rules recognize.
+const CONTEXT_OVERFLOW: &str =
+    r#"{"error":{"code":"context_length_exceeded","message":"Input exceeds the context window"}}"#;
 
 #[async_trait]
 impl ProviderTransport for CloudCodeClient {
@@ -121,7 +128,21 @@ pub fn encode_request(
         None => output_cap,
     };
     config.insert("maxOutputTokens".into(), json!(max_output));
-    if context.thinking != ThinkingLevel::Off {
+    if context.thinking == ThinkingLevel::Off {
+        // A family's Off SKU runs without thinking, whatever the adapter or a rewrite set;
+        // Cloud Code has no thinkingLevel for Off. Standalone models keep the adapter's config.
+        if matches!(profile, WireProfile::Grouped { .. }) {
+            let include_thoughts = config
+                .get("thinkingConfig")
+                .and_then(|thinking| thinking.get("includeThoughts"))
+                .and_then(Value::as_bool);
+            let mut thinking = json!({ "thinkingBudget": 0 });
+            if let Some(include_thoughts) = include_thoughts {
+                thinking["includeThoughts"] = json!(include_thoughts);
+            }
+            config.insert("thinkingConfig".into(), thinking);
+        }
+    } else {
         let include_thoughts = config
             .get("thinkingConfig")
             .and_then(|thinking| thinking.get("includeThoughts"))
@@ -138,17 +159,17 @@ pub fn encode_request(
             config.insert("thinkingConfig".into(), thinking);
         }
     }
-    let mut envelope = json!({
-        "model": variant.id,
-        "request": body,
-        "userAgent": "antigravity",
-        "requestType": "agent",
-        "requestId": request_id,
-    });
+    // Built by hand so the transformed body moves in; json! would serialize a copy.
+    let mut envelope = Map::new();
+    envelope.insert("model".into(), json!(variant.id));
+    envelope.insert("request".into(), body);
+    envelope.insert("userAgent".into(), json!("antigravity"));
+    envelope.insert("requestType".into(), json!("agent"));
+    envelope.insert("requestId".into(), json!(request_id));
     if let Some(project) = project {
-        envelope["project"] = json!(project);
+        envelope.insert("project".into(), json!(project));
     }
-    Ok(envelope)
+    Ok(Value::Object(envelope))
 }
 
 pub(crate) fn stream_response(response: reqwest::Response) -> ProviderResponse {
@@ -159,16 +180,39 @@ pub(crate) fn stream_response(response: reqwest::Response) -> ProviderResponse {
             headers.insert(name, value.clone());
         }
     }
-    // Core would buffer the entire unsuccessful body and may echo it. The status and
-    // retry headers are enough for dispatch; successful SSE stays unbuffered.
+    // Core would buffer the entire unsuccessful body and may echo it, so it sees at most a
+    // fixed signal, read only if core reads the body: retried attempts never wait for it.
+    // Successful SSE stays unbuffered.
     let body = if response.status().is_success() {
         ProviderResponse::from(response).body
     } else {
-        Box::pin(futures::stream::empty())
+        futures::stream::once(rejection_signal(response))
+            .filter_map(|signal| {
+                std::future::ready(signal.map(|signal| Ok(bytes::Bytes::from_static(signal))))
+            })
+            .boxed()
     };
     ProviderResponse {
         status,
         headers,
         body,
     }
+}
+
+/// The fixed overflow signal for an HTTP 400 whose bounded diagnostic names input length.
+/// Anything else, including quota and rate-limit text, stays status-only.
+async fn rejection_signal(response: reqwest::Response) -> Option<&'static [u8]> {
+    if response.status() != StatusCode::BAD_REQUEST {
+        return None;
+    }
+    let body: Value =
+        tokio::time::timeout(ACCOUNT_TIMEOUT, read_json(response, MAX_DIAGNOSTIC_BYTES))
+            .await
+            .ok()??;
+    let error = &body["error"];
+    let message = error["message"].as_str()?;
+    let overflow = error["status"] != "RESOURCE_EXHAUSTED"
+        && !message.to_ascii_lowercase().contains("quota")
+        && is_overflow_diagnostic(message);
+    overflow.then_some(CONTEXT_OVERFLOW.as_bytes())
 }

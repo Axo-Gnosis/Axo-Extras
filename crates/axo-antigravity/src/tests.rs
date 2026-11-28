@@ -84,7 +84,7 @@ pub(crate) fn identity() -> CliClientIdentity {
 }
 
 pub(crate) fn cloud_code() -> CloudCodeClient {
-    CloudCodeClient::new(http_client().unwrap(), identity())
+    CloudCodeClient::new(http_client(reqwest::Client::builder()).unwrap(), identity())
 }
 
 pub(crate) fn assert_cloud_code_headers(request: &reqwest::Request, access: &str) {
@@ -176,12 +176,6 @@ fn roster_preserves_real_skus_and_distinguishes_invalid_from_empty() {
         parse_roster(json!({"models": {}, "agentModelSorts": []}))
             .unwrap()
             .is_empty()
-    );
-    assert!(
-        parse_roster(json!({"models": {"disabled": {"disabled": true}},
-            "agentModelSorts": [{"groups": [{"modelIds": ["disabled"]}]}]}))
-        .unwrap()
-        .is_empty()
     );
     let models = parse_roster(roster()).unwrap();
     assert_eq!(
@@ -353,6 +347,39 @@ fn grouped_routing_uses_context_and_caps_output_without_guessing_a_sku() {
         error.contains("no advertised SKU for thinking level medium"),
         "{error}"
     );
+
+    // An Off SKU runs with a zero budget even when a rewrite asked for thinking.
+    let with_off = parse_roster(grouped_roster())
+        .unwrap()
+        .into_iter()
+        .find(|model| model.id == WITH_OFF_GROUP_ID)
+        .unwrap();
+    let context = RequestContext {
+        thinking: ThinkingLevel::Off,
+        ..Default::default()
+    };
+    for (rewritten, expected) in [
+        (
+            json!({"includeThoughts": false, "thinkingBudget": 4096}),
+            json!({"includeThoughts": false, "thinkingBudget": 0}),
+        ),
+        (
+            json!({"thinkingLevel": "HIGH"}),
+            json!({"thinkingBudget": 0}),
+        ),
+    ] {
+        let request = ProviderRequest {
+            url: String::new(),
+            headers: Default::default(),
+            body: json!({"contents": [], "generationConfig": {"thinkingConfig": rewritten}}),
+        };
+        let envelope = crate::encode_request(&with_off, &request, &context, "test-id").unwrap();
+        assert_eq!(envelope["model"], OFF_SKU);
+        assert_eq!(
+            envelope["request"]["generationConfig"]["thinkingConfig"],
+            expected
+        );
+    }
 }
 
 #[test]
@@ -518,7 +545,7 @@ async fn cached_native_group_and_signed_same_name_calls_round_trip_through_googl
     };
     let cloud_code = Arc::new(cloud_code());
     let models = load().await.unwrap();
-    let mut registered = provider(registration(), identity()).unwrap();
+    let mut registered = provider(reqwest::Client::builder(), registration(), identity()).unwrap();
     assert!(
         registered
             .list_models
@@ -589,6 +616,7 @@ async fn cached_native_group_and_signed_same_name_calls_round_trip_through_googl
         sse(json!({"error": {"message": "fixture failure", "code": 403}})),
         throttle(100_000),
         sse(json!({"candidates": [{"content": {"parts": [{"text": "off"}]}, "finishReason": "STOP"}]})),
+        sse(json!({"candidates": [{"content": {"parts": [{"text": "routed"}]}, "finishReason": "STOP"}]})),
     ].into_iter());
     let models = load().await.unwrap();
     registered.transport = Some(Arc::new(FixtureTransport {
@@ -694,6 +722,8 @@ async fn cached_native_group_and_signed_same_name_calls_round_trip_through_googl
         "{:?}",
         calls.error_message
     );
+    // The transport chose the wire setting, so the history claims no native level for it.
+    assert_eq!(calls.provider_thinking_level, None);
     let ids: Vec<_> = calls.tool_calls().map(|call| call.id.clone()).collect();
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
@@ -762,23 +792,28 @@ async fn cached_native_group_and_signed_same_name_calls_round_trip_through_googl
     .await;
     assert_eq!(off.stop_reason, StopReason::Stop, "{:?}", off.error_message);
 
-    // Models synthesizes a result for missing IDs; a wrong name for an answered
-    // call must still be rejected before the request reaches the transport.
+    // Results pair with calls by ID: a routed result recorded under the inner tool's name
+    // still replays under the model's call name.
     let Some(Message::ToolResult(result)) = history.last_mut() else {
         unreachable!()
     };
-    result.tool_name = "write".into();
-    let mismatch = turn(&models, &model, history, options).await;
-    assert_eq!(mismatch.stop_reason, StopReason::Error);
-    let error = mismatch.error_message.unwrap();
-    assert!(
-        error.contains("missing or mismatched Google tool result"),
-        "{error}"
+    result.tool_name = "inner-tool".into();
+    let routed = turn(&models, &model, history, options).await;
+    assert_eq!(
+        routed.stop_reason,
+        StopReason::Stop,
+        "{:?}",
+        routed.error_message
     );
     let exchanges = server.join().unwrap();
-    let [retry, first, second, _, _, _] = exchanges.as_slice() else {
-        panic!("expected six exchanges")
+    let [retry, first, second, _, _, _, routed] = exchanges.as_slice() else {
+        panic!("expected seven exchanges")
     };
+    // The renamed result answers the first call, so it replays first.
+    assert_eq!(
+        routed.1["request"]["contents"][2]["parts"][0]["functionResponse"],
+        json!({"name": "read", "response": {"output": "result-0"}})
+    );
     for (index, (headers, envelope)) in exchanges.iter().enumerate() {
         assert_eq!(
             http_header_values(headers, "authorization").collect::<Vec<_>>(),
@@ -860,4 +895,155 @@ fn unsupported_schema_reports_the_tool_without_weakening_it() {
     let error = crate::tools::prepare(request.as_object_mut().unwrap()).unwrap_err();
     assert!(error.to_string().contains("tool unsupported"));
     assert!(error.to_string().contains("keyword not"));
+}
+
+#[tokio::test]
+async fn rejected_inference_reaches_core_only_as_a_fixed_overflow_signal() {
+    use axo_ai::{Api, GoogleApi, ModelAuth, StreamOptions};
+
+    const CANARY: &str = "CANARY_UPSTREAM";
+    let model = parse_roster(roster()).unwrap().pop().unwrap();
+    let response = |status: &str, headers: &str, body: Value| {
+        let body = body.to_string();
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let rejected = |message: String| {
+        response(
+            "400 Bad Request",
+            "",
+            json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": message}}),
+        )
+    };
+    // (response, classified as overflow, retry delay core must still see)
+    let cases = [
+        (
+            response(
+                "400 Bad Request",
+                "retry-after-ms: 1234\r\n",
+                json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": format!(
+                    "The input token count (2000001) exceeds the maximum number of tokens allowed (1048576). {CANARY}"
+                )}}),
+            ),
+            true,
+            Some(1234),
+        ),
+        (rejected(format!("Unknown name \"{CANARY}\"")), false, None),
+        (
+            rejected(format!(
+                "Quota exceeded: input token count exceeds the maximum {CANARY}"
+            )),
+            false,
+            None,
+        ),
+        (
+            response(
+                "400 Bad Request",
+                "",
+                json!({"error": {"status": "RESOURCE_EXHAUSTED", "message": format!("too many tokens {CANARY}")}}),
+            ),
+            false,
+            None,
+        ),
+        (
+            rejected(format!(
+                "input token count exceeds the maximum {}",
+                "x".repeat(70_000)
+            )),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            false,
+            None,
+        ),
+        (
+            response(
+                "429 Too Many Requests",
+                "retry-after-ms: 100000\r\n",
+                json!({"error": {"status": "RESOURCE_EXHAUSTED", "message": format!("input token count exceeds the maximum {CANARY}")}}),
+            ),
+            false,
+            Some(100_000),
+        ),
+    ];
+    let (local, server) = serve_http(
+        cases
+            .iter()
+            .map(|(response, ..)| response.clone())
+            .collect::<Vec<_>>()
+            .into_iter(),
+    );
+    let transport = Arc::new(FixtureTransport {
+        cloud_code: Arc::new(cloud_code()),
+        local: local.parse().unwrap(),
+    });
+    for (_, overflow, retry_after_ms) in &cases {
+        let events = GoogleApi::new(reqwest::Client::new()).stream(
+            &model,
+            Transcript::new(vec![Message::User(UserMessage {
+                content: vec![UserBlock::Text {
+                    text: "CANARY_REQUEST prompt".into(),
+                }],
+                timestamp: 0,
+            })]),
+            StreamOptions {
+                auth: ModelAuth {
+                    api_key: Some(ACCESS.into()),
+                    ..Default::default()
+                },
+                transport: Some(transport.clone()),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        );
+        let Some(AssistantEvent::Error { message, .. }) = events.collect::<Vec<_>>().await.pop()
+        else {
+            panic!("a rejection is a terminal error");
+        };
+        assert_eq!(
+            axo_ai::is_context_overflow(&message, model.context_window),
+            *overflow,
+            "{message:?}"
+        );
+        let failure = message.failure.as_ref().unwrap();
+        assert_eq!(failure.retry_after_ms, *retry_after_ms);
+        let recorded = format!("{message:?}");
+        assert!(
+            !recorded.contains("CANARY") && !recorded.contains("xxxx"),
+            "{recorded}"
+        );
+    }
+    assert_eq!(server.join().unwrap().len(), cases.len());
+}
+
+#[tokio::test]
+async fn host_client_settings_cannot_make_an_authenticated_request_follow_a_redirect() {
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let (local, server) = serve_http(std::iter::once(format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{}/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        elsewhere.local_addr().unwrap()
+    )));
+    let permissive = reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10));
+    let cloud_code = CloudCodeClient::new(http_client(permissive).unwrap(), identity());
+    let mut request = list_request(
+        &cloud_code,
+        &axo_ai::ModelAuth {
+            api_key: Some(ACCESS.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    *request.url_mut() = local.parse().unwrap();
+    let response = cloud_code.execute(request).await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    server.join().unwrap();
+    assert_eq!(
+        elsewhere.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

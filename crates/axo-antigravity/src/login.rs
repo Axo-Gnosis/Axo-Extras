@@ -1,6 +1,7 @@
 //! Google desktop OAuth. The verifier and authorization code stay in this login future.
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
 use crate::cloud_code::CloudCodeClient;
+use crate::json::read_json;
 use crate::{DesktopOAuthClient, PROJECT_ID, login_required, project};
 
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -27,6 +29,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CALLBACK_BYTES: usize = 16 * 1024;
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
 pub(crate) struct AntigravityLogin {
     http: reqwest::Client,
@@ -47,15 +50,29 @@ impl AntigravityLogin {
         }
     }
 
-    async fn authorize(&self, interaction: &dyn LoginInteraction) -> Result<Credential, Error> {
+    /// Bind the callback before anything opens the browser. Production always passes the
+    /// fixed `CALLBACK_ADDR` that `REDIRECT_URI` names.
+    async fn login_at(
+        &self,
+        addr: SocketAddr,
+        interaction: &dyn LoginInteraction,
+    ) -> Result<Credential, Error> {
+        let listener = TcpListener::bind(addr).await.map_err(|_| {
+            Error::Auth(format!(
+                "Antigravity login could not bind to {addr}; free the callback port and try again"
+            ))
+        })?;
+        self.authorize(listener, interaction).await
+    }
+
+    async fn authorize(
+        &self,
+        listener: TcpListener,
+        interaction: &dyn LoginInteraction,
+    ) -> Result<Credential, Error> {
         let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         let url = authorization_url(&self.oauth, &verifier, &state);
-        let listener = TcpListener::bind(CALLBACK_ADDR).await.map_err(|_| {
-            Error::Auth(format!(
-                "Antigravity login could not bind to {CALLBACK_ADDR}; free the callback port and try again"
-            ))
-        })?;
         let code = authorization_code(listener, interaction, &url, &state).await?;
         let tokens = self
             .token(&[
@@ -102,13 +119,13 @@ impl AntigravityLogin {
             struct Rejection {
                 error: String,
             }
-            let body: Option<Rejection> = project::read_json(response, 16 * 1024).await;
+            let body: Option<Rejection> = read_json(response, MAX_TOKEN_BYTES).await;
             return Err(token_rejection(
                 status,
                 body.as_ref().map(|body| body.error.as_str()),
             ));
         }
-        let body = project::read_json(response, 16 * 1024)
+        let body = read_json(response, MAX_TOKEN_BYTES)
             .await
             .ok_or_else(|| token_failure("invalid token response or timed out"))?;
         Tokens::parse(body, now)
@@ -118,7 +135,8 @@ impl AntigravityLogin {
 #[async_trait]
 impl ProviderLogin for AntigravityLogin {
     async fn login(&self, interaction: &dyn LoginInteraction) -> Result<Credential, Error> {
-        tokio::time::timeout(LOGIN_TIMEOUT, self.authorize(interaction))
+        let addr = CALLBACK_ADDR.parse().expect("fixed callback address");
+        tokio::time::timeout(LOGIN_TIMEOUT, self.login_at(addr, interaction))
             .await
             .map_err(|_| Error::Auth("Antigravity login timed out".into()))?
     }
@@ -202,15 +220,19 @@ async fn authorization_code(
     state: &str,
 ) -> Result<String, Error> {
     interaction.open_url(url.as_str(), None).await;
-    let callback = pin!(wait_for_callback(&listener, state));
+    let mut callback = pin!(wait_for_callback(&listener, state));
     let prompt = LoginPrompt {
         message: "If the browser callback does not complete, paste the entire callback URL".into(),
         placeholder: None,
         secret: true,
     };
     tokio::select! {
-        result = callback => result,
-        result = interaction.prompt(&prompt) => parse_paste(&result?, state),
+        result = &mut callback => result,
+        result = interaction.prompt(&prompt) => match result {
+            // The paste is optional: without input, the browser callback is the only channel.
+            Err(Error::InputUnavailable) => callback.await,
+            result => parse_paste(&result?, state),
+        },
     }
 }
 
@@ -350,6 +372,7 @@ fn is_token(value: &str) -> bool {
 #[derive(Deserialize)]
 struct TokenBody {
     access_token: String,
+    token_type: Option<String>,
     refresh_token: Option<String>,
     expires_in: i64,
 }
@@ -362,6 +385,14 @@ struct Tokens {
 
 impl Tokens {
     fn parse(body: TokenBody, now: i64) -> Result<Self, Error> {
+        // Cloud Code takes only bearer tokens; anything else is unusable, not renewable.
+        if !body
+            .token_type
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
+        {
+            return Err(token_failure("missing or unsupported token type"));
+        }
         if !is_token(&body.access_token) {
             return Err(token_failure("invalid access token"));
         }
@@ -429,7 +460,7 @@ mod tests {
     fn oauth_token_grants_do_not_carry_cloud_code_identity() {
         use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 
-        let http = http_client().unwrap();
+        let http = http_client(reqwest::Client::builder()).unwrap();
         let cloud_code = Arc::new(CloudCodeClient::new(http.clone(), identity()));
         let login = AntigravityLogin::new(http, cloud_code, registration());
         for grant in ["authorization_code", "refresh_token"] {
@@ -569,6 +600,7 @@ mod tests {
                 Tokens::parse(
                     TokenBody {
                         access_token: "new-access".into(),
+                        token_type: Some("Bearer".into()),
                         refresh_token: returned.map(str::to_owned),
                         expires_in: 3600,
                     },
@@ -585,25 +617,37 @@ mod tests {
                 expected_credential
             });
         }
-        for (access, expires, now) in [
-            ("", 3600, 0),
-            (" ", 3600, 0),
-            ("secret", 0, 0),
-            ("secret", -1, 0),
-            ("secret", i64::MAX, 0),
-            ("secret", 1, i64::MAX),
+        let grant = |access: &str, kind: Option<&str>, expires_in, now| {
+            Tokens::parse(
+                TokenBody {
+                    access_token: access.into(),
+                    token_type: kind.map(str::to_owned),
+                    refresh_token: Some("secret-refresh".into()),
+                    expires_in,
+                },
+                now,
+            )
+        };
+        assert_eq!(
+            grant("secret", Some("bearer"), 1, 0).unwrap().access,
+            "secret"
+        );
+        for (access, kind, expires, now) in [
+            ("", Some("Bearer"), 3600, 0),
+            (" ", Some("Bearer"), 3600, 0),
+            ("secret", Some("Bearer"), 0, 0),
+            ("secret", Some("Bearer"), -1, 0),
+            ("secret", Some("Bearer"), i64::MAX, 0),
+            ("secret", Some("Bearer"), 1, i64::MAX),
+            ("secret", None, 3600, 0),
+            ("secret", Some(""), 3600, 0),
+            ("secret", Some("MAC"), 3600, 0),
+            ("secret", Some("Bearer secret"), 3600, 0),
         ] {
-            assert!(
-                Tokens::parse(
-                    TokenBody {
-                        access_token: access.into(),
-                        refresh_token: None,
-                        expires_in: expires
-                    },
-                    now
-                )
-                .is_err()
-            );
+            let Err(error) = grant(access, kind, expires, now) else {
+                panic!("accepted an unusable grant");
+            };
+            assert!(!error.to_string().contains("secret"), "{error}");
         }
         assert!(matches!(
             token_rejection(reqwest::StatusCode::BAD_REQUEST, Some("invalid_grant")),
@@ -616,11 +660,31 @@ mod tests {
     }
 
     #[derive(Default)]
+    enum Answer {
+        #[default]
+        Pending,
+        Cancel,
+        Unavailable,
+    }
+
+    #[derive(Default)]
     struct Ui {
+        /// The test-owned callback socket, which must already be bound when the browser opens.
+        callback: Option<SocketAddr>,
+        answer: Answer,
         opened: AtomicBool,
         prompted: Notify,
         dropped: AtomicBool,
-        prompt_error: bool,
+    }
+
+    impl Ui {
+        fn new(callback: SocketAddr, answer: Answer) -> Self {
+            Self {
+                callback: Some(callback),
+                answer,
+                ..Self::default()
+            }
+        }
     }
 
     struct PromptGuard<'a>(&'a AtomicBool);
@@ -634,17 +698,23 @@ mod tests {
     impl LoginInteraction for Ui {
         async fn open_url(&self, _: &str, _: Option<&str>) {
             self.opened.store(true, Ordering::Relaxed);
-            assert!(TcpListener::bind(CALLBACK_ADDR).await.is_err());
+            let callback = self
+                .callback
+                .expect("a browser login has a callback socket");
+            assert!(TcpListener::bind(callback).await.is_err());
         }
         async fn prompt(&self, prompt: &LoginPrompt) -> Result<String, Error> {
             assert!(prompt.secret);
             assert!(prompt.message.contains("entire callback URL"));
-            if self.prompt_error {
-                return Err(Error::Auth("synthetic prompt cancellation".into()));
-            }
-            let _guard = PromptGuard(&self.dropped);
             self.prompted.notify_one();
-            std::future::pending().await
+            match self.answer {
+                Answer::Cancel => Err(Error::Auth("synthetic prompt cancellation".into())),
+                Answer::Unavailable => Err(Error::InputUnavailable),
+                Answer::Pending => {
+                    let _guard = PromptGuard(&self.dropped);
+                    std::future::pending().await
+                }
+            }
         }
         async fn device_code(&self, _: &DeviceCode) {
             panic!("not a device flow")
@@ -714,7 +784,8 @@ mod tests {
         .await
         .unwrap();
         for project in [Some("actual-project"), None] {
-            let mut provider = crate::provider(registration(), identity()).unwrap();
+            let mut provider =
+                crate::provider(reqwest::Client::builder(), registration(), identity()).unwrap();
             provider.login = Some(Arc::new(CompletedLogin(project)));
             provider.list_models = None;
             models.register("axo-extras", provider).unwrap();
@@ -739,6 +810,41 @@ mod tests {
         }
     }
 
+    /// The real login flow on a test-owned loopback socket instead of the fixed callback port.
+    struct Loopback {
+        addr: SocketAddr,
+        /// Bound in advance, or `None` to bind `addr` inside the login.
+        listener: std::sync::Mutex<Option<TcpListener>>,
+    }
+
+    impl Loopback {
+        async fn bound() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            Self {
+                addr: listener.local_addr().unwrap(),
+                listener: std::sync::Mutex::new(Some(listener)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ProviderLogin for Loopback {
+        async fn login(&self, interaction: &dyn LoginInteraction) -> Result<Credential, Error> {
+            let http = http_client(reqwest::Client::builder()).unwrap();
+            let cloud_code = Arc::new(CloudCodeClient::new(http.clone(), identity()));
+            let login = AntigravityLogin::new(http, cloud_code, registration());
+            let listener = self.listener.lock().unwrap().take();
+            match listener {
+                Some(listener) => login.authorize(listener, interaction).await,
+                None => login.login_at(self.addr, interaction).await,
+            }
+        }
+
+        async fn refresh(&self, _: Credential) -> Result<Credential, Error> {
+            panic!("an unfinished login does not refresh")
+        }
+    }
+
     #[tokio::test]
     async fn no_open_on_bind_failure_and_cancel_saves_nothing() {
         let directory = tempfile::tempdir().unwrap();
@@ -753,19 +859,30 @@ mod tests {
         })
         .await
         .unwrap();
-        models
-            .register(
-                "axo-extras",
-                crate::provider(registration(), identity()).unwrap(),
-            )
-            .unwrap();
-        let ui = Ui::default();
-        let occupied = TcpListener::bind(CALLBACK_ADDR).await.unwrap();
+        let register = |login: Loopback| {
+            let mut provider =
+                crate::provider(reqwest::Client::builder(), registration(), identity()).unwrap();
+            provider.login = Some(Arc::new(login));
+            models.register("axo-extras", provider).unwrap();
+        };
+
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        register(Loopback {
+            addr,
+            listener: std::sync::Mutex::new(None),
+        });
+        let ui = Ui::new(addr, Answer::Pending);
         let error = models.login(PROVIDER, &ui).await.unwrap_err().to_string();
-        assert!(error.contains("callback port"));
+        assert!(error.contains("callback port"), "{error}");
         assert!(!ui.opened.load(Ordering::Relaxed));
         drop(occupied);
 
+        // The host cancels by dropping the login; the pending prompt and listener go with it.
+        let loopback = Loopback::bound().await;
+        let addr = loopback.addr;
+        register(loopback);
+        let ui = Ui::new(addr, Answer::Pending);
         let mut login = Box::pin(models.login(PROVIDER, &ui));
         tokio::time::timeout(Duration::from_secs(2), async {
             tokio::select! {
@@ -776,20 +893,22 @@ mod tests {
         .await
         .unwrap();
         drop(login);
+        assert!(ui.opened.load(Ordering::Relaxed));
         assert!(ui.dropped.load(Ordering::Relaxed));
-        assert!(TcpListener::bind(CALLBACK_ADDR).await.is_ok());
+        assert!(TcpListener::bind(addr).await.is_ok());
 
-        let cancelled = Ui {
-            prompt_error: true,
-            ..Ui::default()
-        };
+        // An explicit prompt cancellation ends the login while the callback is still pending.
+        let loopback = Loopback::bound().await;
+        let addr = loopback.addr;
+        register(loopback);
+        let cancelled = Ui::new(addr, Answer::Cancel);
         let error =
             tokio::time::timeout(Duration::from_secs(2), models.login(PROVIDER, &cancelled))
                 .await
                 .unwrap()
                 .unwrap_err();
         assert_eq!(error.to_string(), "synthetic prompt cancellation");
-        assert!(TcpListener::bind(CALLBACK_ADDR).await.is_ok());
+        assert!(TcpListener::bind(addr).await.is_ok());
         assert_eq!(
             store
                 .get(&models.credential_slot(PROVIDER).unwrap())
@@ -798,5 +917,37 @@ mod tests {
             None
         );
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn unavailable_prompt_keeps_waiting_for_the_same_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ui = Ui::new(addr, Answer::Unavailable);
+        let url = authorization_url(&registration(), "verifier", "st");
+        let browser = async {
+            // Answer only once the prompt has already reported that it has no input.
+            ui.prompted.notified().await;
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET /oauth-callback?code=accepted&state=st HTTP/1.1\r\nHost: {CALLBACK_ADDR}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        };
+        let (code, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(authorization_code(listener, &ui, &url, "st"), browser)
+        })
+        .await
+        .unwrap();
+        assert_eq!(code.unwrap(), "accepted");
+        assert!(ui.opened.load(Ordering::Relaxed));
     }
 }

@@ -9,34 +9,32 @@ use reqwest::{Request, Response, StatusCode};
 use serde_json::Value;
 
 use crate::cloud_code::CloudCodeClient;
-use crate::models::list_request;
-use crate::project::{MAX_RESPONSE_BYTES, read_json};
+use crate::json::{MAX_RESPONSE_BYTES, read_json};
+use crate::models::known_rpc_status;
 
 #[async_trait]
 impl ProviderUsage for CloudCodeClient {
     async fn fetch(&self, auth: ModelAuth) -> Result<AccountUsage, Error> {
-        let response = self.execute_usage(summary_request(self, &auth)?).await?;
+        let response = self
+            .execute(summary_request(self, &auth)?)
+            .await
+            .map_err(|error| {
+                let reason = if error.is_timeout() {
+                    "request timed out"
+                } else {
+                    "request failed"
+                };
+                Error::Auth(format!("Antigravity usage: {reason}"))
+            })?;
+        // Unsupported or bucketless summaries reprobe on every due refresh rather than being
+        // cached as absent: a deployment can start reporting buckets at any time.
         if summary_supported(response.status())? {
             let body = usage_json(response).await?;
             if let Some(report) = summary_report(&body)? {
                 return Ok(report);
             }
         }
-        let response = self.execute_usage(list_request(self, &auth)?).await?;
-        roster_report(&usage_json(response).await?)
-    }
-}
-
-impl CloudCodeClient {
-    async fn execute_usage(&self, request: Request) -> Result<Response, Error> {
-        self.execute(request).await.map_err(|error| {
-            let reason = if error.is_timeout() {
-                "request timed out"
-            } else {
-                "request failed"
-            };
-            Error::Auth(format!("Antigravity usage: {reason}"))
-        })
+        roster_report(&self.fetch_available_models(&auth).await?)
     }
 }
 
@@ -87,6 +85,13 @@ struct SummaryBucket {
 
 /// None is reserved for a valid summary with no buckets, even before filtering.
 fn summary_report(body: &Value) -> Result<Option<AccountUsage>, Error> {
+    if let Some(error) = body.get("error").filter(|error| !error.is_null()) {
+        let status = known_rpc_status(error)
+            .map_or_else(String::new, |status| format!(" (status={status})"));
+        return Err(Error::Auth(format!(
+            "Antigravity usage: quota summary reported an error{status}"
+        )));
+    }
     let mut buckets = BTreeMap::new();
     for (index, group) in rows(body, "groups")?.iter().enumerate() {
         let scope = nonempty(&group["displayName"]);
@@ -328,15 +333,40 @@ mod tests {
             }
         }
         assert!(summary_report(&json!({})).unwrap().is_none());
+        assert!(summary_report(&json!({"error": null})).unwrap().is_none());
+        // An in-band error is a failed refresh, never an empty summary to fall back from.
+        for rejected in [
+            json!({"error": {"code": 7, "message": "CANARY person@example.test"}}),
+            json!({"error": "CANARY", "buckets": [{"bucketId": "count", "remainingAmount": 3}]}),
+        ] {
+            let error = summary_report(&rejected).unwrap_err().to_string();
+            assert!(error.contains("quota summary reported an error"), "{error}");
+            assert!(!error.contains("CANARY") && !error.contains('@'), "{error}");
+        }
+        assert!(
+            summary_report(&json!({"error": {"status": "PERMISSION_DENIED"}}))
+                .unwrap_err()
+                .to_string()
+                .ends_with("(status=PERMISSION_DENIED)")
+        );
         assert!(
             summary_report(&json!({"buckets": [], "groups": [{"buckets": []}]}))
                 .unwrap()
                 .is_none()
         );
+        // Disabled-only and a real zero balance are known, unlike a bucketless summary.
         assert_eq!(
             summary_report(&json!({"buckets": [{"bucketId": "disabled", "disabled": true}]}))
                 .unwrap(),
             Some(AccountUsage::default())
+        );
+        assert_eq!(
+            summary_report(&json!({"buckets": [{"bucketId": "zero", "remainingAmount": 0}]}))
+                .unwrap()
+                .unwrap()
+                .limits[0]
+                .remaining,
+            Some(0)
         );
         for malformed in [
             json!([]),
