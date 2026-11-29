@@ -629,18 +629,17 @@ async fn cached_native_group_and_signed_same_name_calls_round_trip_through_googl
         .expect("discovered group restored from disk");
     let mut auth = models.auth(&model).await.unwrap();
     assert!(auth.credential_metadata.is_empty());
-    let listing_payload = grouped_roster().to_string();
+    let mut roster = grouped_roster();
+    // The full roster includes metadata that isn't published in the chat picker.
+    roster["unusedMetadata"] = json!("x".repeat(crate::json::MAX_RESPONSE_BYTES));
+    let listing_payload = roster.to_string();
     let (listing_url, listing_server) = serve_http(std::iter::once(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{listing_payload}",
         listing_payload.len()
     )));
     let mut listing = list_request(&cloud_code, &auth).unwrap();
     *listing.url_mut() = listing_url.parse().unwrap();
-    let received = cloud_code
-        .execute(listing)
-        .await
-        .unwrap()
-        .json()
+    let received = crate::models::read_roster(cloud_code.execute(listing).await.unwrap())
         .await
         .unwrap();
     assert_eq!(parse_roster(received).unwrap()[0].id, GROUP_ID);

@@ -25,7 +25,7 @@ Entitlement, validation and operation failures stop login. Errors carry only fix
 
 The catalog follows the account's native agent menu (`agentModelSorts`), not the full roster. Disabled and internal rows and image-generation models are excluded, as are specialized routes Antigravity lists without internal flags: `tab_*`, and `gemini-pro-orchestrator` and `gemini-flash-worker-agy` with their dash variants. Being listed is not proof of entitlement or available quota; Cloud Code decides at request time.
 
-Missing or invalid `agentModelSorts` fails the listing rather than exposing the uncurated roster; an explicitly empty menu is valid. Roster responses are read under a decoded-size cap; a malformed, oversized or rejected roster fails the refresh, and axo keeps the last good listing. Listing errors carry the HTTP status, known RPC status and reason codes, or the shapes of unrecognized fields, never the upstream message.
+Missing or invalid `agentModelSorts` fails the listing rather than exposing the uncurated roster; an explicitly empty menu is valid. Roster responses are read under an 8 MiB decoded-size cap (separate from small account replies); a malformed, oversized or rejected roster fails the refresh, and axo keeps the last good listing. Listing errors carry the HTTP status, known RPC status and reason codes, or the shapes of unrecognized fields, never the upstream message.
 
 ## Routing
 

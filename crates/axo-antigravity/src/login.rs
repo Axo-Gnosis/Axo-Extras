@@ -119,7 +119,7 @@ impl AntigravityLogin {
             struct Rejection {
                 error: String,
             }
-            let body: Option<Rejection> = read_json(response, MAX_TOKEN_BYTES).await;
+            let body: Option<Rejection> = read_json(response, MAX_TOKEN_BYTES).await.ok();
             return Err(token_rejection(
                 status,
                 body.as_ref().map(|body| body.error.as_str()),
@@ -127,7 +127,7 @@ impl AntigravityLogin {
         }
         let body = read_json(response, MAX_TOKEN_BYTES)
             .await
-            .ok_or_else(|| token_failure("invalid token response or timed out"))?;
+            .map_err(token_failure)?;
         Tokens::parse(body, now)
     }
 }

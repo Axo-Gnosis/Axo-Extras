@@ -87,7 +87,7 @@ impl Request {
                 failure(&format!("{operation}: {reason}"))
             })?;
         let status = response.status();
-        let body: Option<Value> = read_json(response, MAX_RESPONSE_BYTES).await;
+        let body: Option<Value> = read_json(response, MAX_RESPONSE_BYTES).await.ok();
         if !status.is_success() {
             return Err(rpc_failure(
                 &format!("{operation} rejected (HTTP {})", status.as_u16()),

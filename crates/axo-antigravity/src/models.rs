@@ -12,6 +12,9 @@ use crate::cloud_code::CloudCodeClient;
 use crate::json::{MAX_RESPONSE_BYTES, read_json};
 use crate::project::rpc_detail_reason;
 
+// The full roster carries metadata for every SKU, not just the curated chat rows.
+const MAX_ROSTER_BYTES: usize = 8 * 1024 * 1024;
+
 #[async_trait]
 impl ProviderModels for CloudCodeClient {
     async fn list(&self, request: ModelsRequest) -> Result<Vec<Model>, Error> {
@@ -40,19 +43,23 @@ impl CloudCodeClient {
         // The request's ACCOUNT_TIMEOUT also covers reading the response body.
         if !status.is_success() {
             let body = if status == StatusCode::FORBIDDEN {
-                read_json(response, MAX_RESPONSE_BYTES).await
+                read_json(response, MAX_RESPONSE_BYTES).await.ok()
             } else {
                 None
             };
             return Err(listing_rejection(status, body.as_ref()));
         }
-        read_json(response, MAX_RESPONSE_BYTES).await.ok_or_else(|| {
-            Error::Config(format!(
-                "Antigravity model listing: invalid, oversized or incomplete JSON response (HTTP {})",
-                status.as_u16()
-            ))
-        })
+        read_roster(response).await
     }
+}
+
+pub(crate) async fn read_roster(response: reqwest::Response) -> Result<Value, Error> {
+    let status = response.status().as_u16();
+    read_json(response, MAX_ROSTER_BYTES).await.map_err(|reason| {
+        Error::Config(format!(
+            "Antigravity model listing: {reason} (HTTP {status}, decoded byte limit {MAX_ROSTER_BYTES})"
+        ))
+    })
 }
 
 /// Only the status, fixed RPC vocabulary and field shapes: upstream messages can carry

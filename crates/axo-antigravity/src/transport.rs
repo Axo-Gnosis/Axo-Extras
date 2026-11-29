@@ -208,7 +208,8 @@ async fn rejection_signal(response: reqwest::Response) -> Option<&'static [u8]> 
     let body: Value =
         tokio::time::timeout(ACCOUNT_TIMEOUT, read_json(response, MAX_DIAGNOSTIC_BYTES))
             .await
-            .ok()??;
+            .ok()?
+            .ok()?;
     let error = &body["error"];
     let message = error["message"].as_str()?;
     let overflow = error["status"] != "RESOURCE_EXHAUSTED"

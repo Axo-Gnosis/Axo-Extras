@@ -68,9 +68,9 @@ async fn usage_json(response: Response) -> Result<Value, Error> {
     usage_status(status)?;
     read_json(response, MAX_RESPONSE_BYTES)
         .await
-        .ok_or_else(|| {
+        .map_err(|reason| {
             Error::Config(format!(
-                "Antigravity usage: could not read a bounded JSON response (HTTP {})",
+                "Antigravity usage: {reason} (HTTP {})",
                 status.as_u16()
             ))
         })

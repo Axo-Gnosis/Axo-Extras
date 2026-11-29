@@ -10,15 +10,27 @@ pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub(crate) async fn read_json<T: DeserializeOwned>(
     mut response: reqwest::Response,
     max_bytes: usize,
-) -> Option<T> {
+) -> Result<T, &'static str> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            "response body timed out"
+        } else {
+            "could not read response body"
+        }
+    })? {
         if chunk.len() > max_bytes - body.len() {
-            return None;
+            return Err("decoded response exceeds byte limit");
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    serde_json::from_slice(&body).map_err(|error| {
+        if error.is_eof() {
+            "incomplete JSON response"
+        } else {
+            "invalid JSON response"
+        }
+    })
 }
 
 /// Protobuf JSON may spell a default field as absent or `null`; pair with `#[serde(default)]`.
