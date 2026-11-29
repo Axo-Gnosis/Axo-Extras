@@ -119,7 +119,7 @@ dependencies = [
 [[package]]
 name = "axo"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a8bf7e3b7137e730e10195e79ff90f836d493718#a8bf7e3b7137e730e10195e79ff90f836d493718"
 dependencies = [
  "async-trait",
  "axo-agent",
@@ -139,6 +139,7 @@ dependencies = [
  "landlock",
  "rand 0.10.4",
  "regex",
+ "rquickjs",
  "rustix",
  "schemars",
  "serde",
@@ -161,7 +162,7 @@ dependencies = [
 [[package]]
 name = "axo-agent"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a8bf7e3b7137e730e10195e79ff90f836d493718#a8bf7e3b7137e730e10195e79ff90f836d493718"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -179,7 +180,7 @@ dependencies = [
 [[package]]
 name = "axo-ai"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a8bf7e3b7137e730e10195e79ff90f836d493718#a8bf7e3b7137e730e10195e79ff90f836d493718"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -268,7 +269,7 @@ dependencies = [
 [[package]]
 name = "axo-macros"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a8bf7e3b7137e730e10195e79ff90f836d493718#a8bf7e3b7137e730e10195e79ff90f836d493718"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2689,6 +2690,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "relative-path"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "860463dbb4c1d8d2df5b9938771d671ec6f30a8acea945add969ad74987b2ff0"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2742,6 +2752,35 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rquickjs"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
+dependencies = [
+ "rquickjs-core",
+]
+
+[[package]]
+name = "rquickjs-core"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
+dependencies = [
+ "hashbrown 0.17.2",
+ "relative-path",
+ "rquickjs-sys",
+]
+
+[[package]]
+name = "rquickjs-sys"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
