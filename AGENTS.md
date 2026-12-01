@@ -51,3 +51,5 @@ cargo nextest run --workspace   # or `cargo test --workspace`
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
+
+The dev shell compiles workspace crates incrementally and takes dependencies from `sccache`. While iterating, run the clippy command instead of the check command: clippy reports everything check does and the two share no work, so running both costs about twice as much.
