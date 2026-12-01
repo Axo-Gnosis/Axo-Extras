@@ -11,9 +11,9 @@ repository = "https://git.ryot.foo/toph/Axo-Extras"
 [workspace.dependencies]
 # The rev of `axo`, `axo-agent` and `axo-ai` must equal the host's axo rev, or Cargo builds
 # two copies of each.
-axo = { git = "https://git.ryot.foo/toph/axo.git", rev = "9781b4a902bf5f142192fa33760ee61eac5e94d3" }
-axo-agent = { git = "https://git.ryot.foo/toph/axo.git", rev = "9781b4a902bf5f142192fa33760ee61eac5e94d3" }
-axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "9781b4a902bf5f142192fa33760ee61eac5e94d3" }
+axo = { git = "https://git.ryot.foo/toph/axo.git", rev = "b0ef206ecde046df75d829a8daa986a7072af718" }
+axo-agent = { git = "https://git.ryot.foo/toph/axo.git", rev = "b0ef206ecde046df75d829a8daa986a7072af718" }
+axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "b0ef206ecde046df75d829a8daa986a7072af718" }
 # Versions and features match axo's `[workspace.dependencies]`.
 async-trait = "0.1.92"
 base64 = "0.23.1"

@@ -119,7 +119,7 @@ dependencies = [
 [[package]]
 name = "axo"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=9781b4a902bf5f142192fa33760ee61eac5e94d3#9781b4a902bf5f142192fa33760ee61eac5e94d3"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=b0ef206ecde046df75d829a8daa986a7072af718#b0ef206ecde046df75d829a8daa986a7072af718"
 dependencies = [
  "async-trait",
  "axo-agent",
@@ -162,7 +162,7 @@ dependencies = [
 [[package]]
 name = "axo-agent"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=9781b4a902bf5f142192fa33760ee61eac5e94d3#9781b4a902bf5f142192fa33760ee61eac5e94d3"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=b0ef206ecde046df75d829a8daa986a7072af718#b0ef206ecde046df75d829a8daa986a7072af718"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -180,7 +180,7 @@ dependencies = [
 [[package]]
 name = "axo-ai"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=9781b4a902bf5f142192fa33760ee61eac5e94d3#9781b4a902bf5f142192fa33760ee61eac5e94d3"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=b0ef206ecde046df75d829a8daa986a7072af718#b0ef206ecde046df75d829a8daa986a7072af718"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -269,7 +269,7 @@ dependencies = [
 [[package]]
 name = "axo-macros"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=9781b4a902bf5f142192fa33760ee61eac5e94d3#9781b4a902bf5f142192fa33760ee61eac5e94d3"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=b0ef206ecde046df75d829a8daa986a7072af718#b0ef206ecde046df75d829a8daa986a7072af718"
 dependencies = [
  "proc-macro2",
  "quote",
